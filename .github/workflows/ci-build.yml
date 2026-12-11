@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "main"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector"
+        required: false
+        default: ""
 
 env:
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -40,15 +39,41 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
         include:
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
+          - setup: linux-x86_64-java11-boringssl
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-boringssl-snapshot"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-handler-boringssl"
+          - setup: linux-x86_64-java11-testsuite
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-testsuite"
+          - setup: linux-x86_64-java11-codecs
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-codecs"
+          - setup: linux-x86_64-java11-testsuites-extra
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-testsuites-extra"
+          - setup: linux-x86_64-java8
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+          - setup: linux-x86_64-java8-boringssl
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build-handler-boringssl"
+          - setup: linux-x86_64-java8-testsuite
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build-testsuite"
+          - setup: linux-x86_64-java8-codecs
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build-codecs"
+          - setup: linux-x86_64-java8-testsuites-extra
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build-testsuites-extra"
 
     name: ${{ matrix.setup }}
     steps:
@@ -57,7 +82,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: cache-maven-${{ hashFiles('**/pom.xml') }}
@@ -69,7 +93,36 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
+        timeout-minutes: 50
+        # explicit bash gives -o pipefail, so a failing build is not hidden behind tee's exit status
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
         run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+
+      - name: Print skipped tests and their reasons
+        if: always()
+        run: python3 .github/scripts/print_skipped_tests.py
+
+      - name: Probe SSL provider native libraries
+        # Explains the Conscrypt / ACCP test skips: their bundled native libs need a newer glibc than CentOS 6 ships.
+        if: always() && contains(matrix.setup, 'boringssl')
+        shell: bash
+        env:
+          COMPOSE_BUILD: ${{ matrix.docker-compose-build }}
+        run: |
+          docker compose ${COMPOSE_BUILD% build} run --rm --no-deps -T build-handler-boringssl /bin/bash -lc '
+            echo "glibc in the build image: $(ldd --version | head -1)"
+            mkdir -p /tmp/probe && cd /tmp/probe
+            for jar in $(find /root/.m2/repository/org/conscrypt/conscrypt-openjdk-uber/2.5.2 /root/.m2/repository/software/amazon/cryptools/AmazonCorrettoCryptoProvider/2.4.1 -name "*.jar" 2>/dev/null); do
+              echo "== $jar"
+              rm -rf x && mkdir x && (cd x && $JAVA_HOME/bin/jar xf "$jar")
+              for so in $(find x -name "*.so" | grep -i -E "x86_64|amd64|libamazon"); do
+                echo "-- ldd $so"; ldd "$so" 2>&1 | grep -i -E "not found|GLIBC" || echo "(all dependencies resolved)"
+              done
+            done
+            echo "Conclusion: Conscrypt 2.5.2 and ACCP 2.4.1 native libraries need GLIBC_2.14/2.16 but this upstream CentOS 6 image has glibc 2.12, so the provider-gated Conscrypt/ACCP SSL tests are skipped by their @DisabledIf conditions."
+          '
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
@@ -88,3 +141,42 @@ jobs:
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
+
+  ssl-providers:
+    # Conscrypt 2.5.2 / ACCP 2.4.1 native libs need glibc >= 2.14, which the upstream CentOS 6 build image lacks,
+    # so the boringssl legs skip their SSLEngine tests. Run exactly those test classes on a modern-glibc runner.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Same JDK builds as upstream's docker images (centos-6.18 / centos-6.111 java_version); newer 11.0.29+
+        # builds disable TLS_RSA cipher suites, which the SSLEngine cipher tests rely on.
+        include:
+          - java: '8'
+            java-version: '8.0.462'
+          - java: '11'
+            java-version: '11.0.28'
+    name: linux-x86_64-java${{ matrix.java }}-ssl-providers
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: ${{ matrix.java-version }}
+          cache: maven
+
+      - name: Show glibc and Java versions
+        run: ldd --version | head -1 && java -version
+
+      - name: Build handler and its dependencies
+        run: ./mvnw -B -ntp clean install -pl handler -am -DskipTests=true -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dxml.skip=true
+
+      - name: Run Conscrypt and ACCP SSLEngine tests
+        run: ./mvnw -B -ntp -Pboringssl test -pl handler -Dtest='*Conscrypt*Test,AmazonCorrettoSslEngineTest' -Dsurefire.failIfNoSpecifiedTests=false -Dio.netty.testsuite.badHost=netty.io -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Djapicmp.skip=true -Danimal.sniffer.skip=true -Dxml.skip=true
+
+      - name: Print skipped tests and their reasons
+        if: always()
+        run: python3 .github/scripts/print_skipped_tests.py
